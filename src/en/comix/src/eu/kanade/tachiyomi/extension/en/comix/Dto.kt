@@ -4,7 +4,6 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.math.BigDecimal
@@ -41,6 +40,12 @@ class Manga(
     private val altTitles: List<String> = emptyList(),
     @SerialName("alt_titles") private val altTitlesOld: List<String> = emptyList(),
     private val synopsis: String? = null,
+    /**
+     * HTML twin of [synopsis]. Some titles (notably official/region-locked ones) ship only
+     * this field, or ship an empty plain `synopsis` with the real text here; the site's own
+     * detail page falls back to it. Parsed as a fallback so the description is not blank.
+     */
+    private val synopsisHtml: String? = null,
     private val type: String = "",
     private val poster: Poster? = null,
     private val status: String = "",
@@ -72,11 +77,20 @@ class Manga(
         private val medium: String? = null,
         private val large: String? = null,
     ) {
-        fun from(quality: String?) = when (quality) {
-            "large" -> large ?: medium ?: small ?: ""
-            "small" -> small ?: medium ?: large ?: ""
-            else -> medium ?: large ?: small ?: ""
-        }
+        /**
+         * The API started returning cover paths relative to the site root ("/images/covers/…")
+         * instead of absolute URLs. Stored as-is they are unloadable, and the image loader
+         * fails silently — the tile just stays blank. Resolve them against the source's base
+         * URL here, the single choke point shared by the detail and browse mappings; absolute
+         * values (older cached shapes) pass through untouched.
+         */
+        fun from(quality: String?, baseUrl: String) = when (quality) {
+            "large" -> large ?: medium ?: small
+            "small" -> small ?: medium ?: large
+            else -> medium ?: large ?: small
+        }?.let { path ->
+            if (path.startsWith("http")) path else "$baseUrl$path"
+        } ?: ""
     }
 
     private val fancyScore: String
@@ -102,6 +116,7 @@ class Manga(
 
     fun toSManga(
         posterQuality: String?,
+        baseUrl: String,
         altTitlesInDesc: Boolean = false,
         scorePosition: String,
         showExtraInfo: Boolean = true,
@@ -124,7 +139,10 @@ class Manga(
                 }
             }
 
-            synopsis?.takeUnless { it.isEmpty() }?.let { append(it) }
+            // The site ships the description under `synopsis` on most titles, but some
+            // (official / newer ones) carry only `synopsisHtml`, or an empty plain field.
+            // Fall back so the entry does not open with a blank description.
+            descriptionSource()?.let { append(it) }
 
             val actualAltTitles = altTitles.ifEmpty { altTitlesOld }
             if (altTitlesInDesc && actualAltTitles.isNotEmpty()) {
@@ -163,15 +181,23 @@ class Manga(
             "discontinued" -> SManga.CANCELLED
             else -> SManga.UNKNOWN
         }
-        thumbnail_url = this@Manga.poster?.from(posterQuality)
+        thumbnail_url = this@Manga.poster?.from(posterQuality, baseUrl)
         genre = getGenres(showTags)
     }
 
-    fun toBasicSManga(posterQuality: String?) = SManga.create().apply {
+    /**
+     * Plain-text description body: the plain `synopsis` when present, otherwise the
+     * stripped `synopsisHtml`. Internal so a unit test can check the fallback without
+     * constructing an `SManga` (which is an Android stub in a plain JVM test).
+     */
+    internal fun descriptionSource(): String? = synopsis?.takeUnless { it.isBlank() }
+        ?: synopsisHtml?.let(::stripHtml)?.takeUnless { it.isBlank() }
+
+    fun toBasicSManga(posterQuality: String?, baseUrl: String) = SManga.create().apply {
         url = this@Manga.url?.substringAfter("/title") ?: "/$hid"
         memo = buildJsonObject { put(MANGA_ID_MEMO, hid) }
         title = this@Manga.title
-        thumbnail_url = this@Manga.poster?.from(posterQuality)
+        thumbnail_url = this@Manga.poster?.from(posterQuality, baseUrl)
     }
 
     private fun buildExtraInfo(): List<String> = buildList {
@@ -268,8 +294,28 @@ class ChapterList(
     val chapters: List<Chapter>,
     val complete: Boolean,
     val error: String? = null,
-    val queries: JsonObject? = null,
+    val page: Int? = null,
+    val lastPage: Int? = null,
+    /** How many API calls produced this list; 0 when it came from the WebView. */
+    val requests: Int = 0,
 )
+
+/**
+ * The chapter API's page shape, as the sidecar returns it: an items array plus pagination.
+ * The site's own client reads this directly, so no `result` wrapper is needed.
+ */
+@Serializable
+class ChapterDetailsResponse(
+    val items: List<Chapter> = emptyList(),
+    private val meta: Meta? = null,
+    private val pagination: Pagination? = null,
+) {
+    fun hasNextPage(): Boolean = when {
+        meta != null -> meta.page < meta.actualLastPage
+        pagination != null -> pagination.page < pagination.actualLastPage
+        else -> false
+    }
+}
 
 @Serializable
 class Chapter(
@@ -280,6 +326,13 @@ class Chapter(
     val votes: Int = 0,
     private val createdAtFormatted: String = "",
     val group: ScanlationGroup? = null,
+    /**
+     * The individual who uploaded the chapter. The API sends this alongside [group] and it
+     * is populated for uploads with **no** group — exactly the rows that used to render as
+     * "Unknown" (e.g. RGtheGreat's re-uploads, Silent Reaper's). It is a separate identity
+     * from a scanlation group, so it is only used as a fallback, never as a replacement.
+     */
+    val creator: Creator? = null,
     val isOfficial: Boolean = false,
 ) {
     @Serializable
@@ -287,6 +340,17 @@ class Chapter(
         val id: Int? = null,
         val name: String,
     )
+
+    @Serializable
+    class Creator(
+        val id: Int? = null,
+        private val username: String? = null,
+        private val name: String? = null,
+    ) {
+        /** Display name when the API has one, else the handle. */
+        val displayName: String?
+            get() = name?.takeUnless { it.isBlank() } ?: username?.takeUnless { it.isBlank() }
+    }
 
     fun toSChapter(mangaSlug: String) = SChapter.create().apply {
         url = this@Chapter.url.indexOf("/title/").let { index ->
@@ -300,7 +364,7 @@ class Chapter(
             put(CHAPTER_ID_MEMO, id)
             put(CHAPTER_VOTES_MEMO, votes)
             put(CHAPTER_OFFICIAL_MEMO, isOfficial)
-            group?.id?.let { put(CHAPTER_GROUP_ID_MEMO, it) }
+            group?.id?.takeIf { it > 0 }?.let { put(CHAPTER_GROUP_ID_MEMO, it) }
         }
         name = buildString {
             append("Chapter ")
@@ -309,13 +373,26 @@ class Chapter(
         }
         date_upload = parseRelativeDate(this@Chapter.createdAtFormatted)
         chapter_number = this@Chapter.number.toFloat()
-        scanlator = if (this@Chapter.group != null) {
-            this@Chapter.group.name
-        } else if (this@Chapter.isOfficial) {
-            "Official"
-        } else {
-            "Unknown"
-        }
+        scanlator = scanlatorLabel()
+    }
+
+    /**
+     * Best available uploader label, in order of specificity.
+     *
+     * The API is inconsistent about where attribution lives: official publisher releases
+     * carry a `group` (Manga UP!, Comikey, Square Enix Manga), while community uploads
+     * often have **no group at all** and only a `creator` (RGtheGreat, Silent Reaper).
+     * Reading only `group` therefore rendered a large share of rows as "Unknown" even
+     * though the site knows who uploaded them.
+     *
+     * `groupId: 0` is the API's "no group" sentinel — it is not a real id, so it must not
+     * be treated as one. Official chapters with no group and no creator fall back to a
+     * plain "Official" rather than "Unknown", because we do know that much.
+     */
+    private fun scanlatorLabel(): String {
+        group?.name?.takeUnless { it.isBlank() }?.let { return it }
+        creator?.displayName?.let { return it }
+        return if (isOfficial) "Official" else "Unknown"
     }
 }
 
@@ -343,7 +420,69 @@ class ChapterPages(
     )
 }
 
+/**
+ * What the sidecar returns for `/api/v1/chapters/{id}`: the whole chapter object, whose `pages`
+ * field holds the page list. A sidecar that returns the bare page list is also accepted, in
+ * which case [bare] is set instead.
+ */
+@Serializable
+class SidecarChapterResponse(
+    val pages: ChapterPages? = null,
+    val baseUrl: String = "",
+    val items: List<ChapterPages.PageDto> = emptyList(),
+    private val alt: List<String>? = null,
+    private val node: String? = null,
+) {
+    /** The page list, from either shape. */
+    fun pageList(): ChapterPages? = pages ?: if (items.isNotEmpty()) {
+        ChapterPages(baseUrl = baseUrl, items = items, alt = alt, node = node)
+    } else {
+        null
+    }
+}
+
 private val DATE_REGEX = Regex("""^(\d+)\s*(s|m|h|d|w|mo|mos|y|yr|yrs|min|mins|sec|secs|hr|hrs|day|days|week|weeks|month|months|year|years)$""")
+
+/**
+ * Converts the site's `synopsisHtml` into readable text.
+ *
+ * Deliberately simple: the tag shapes are a closed set (p / br / b / strong / i / a / span),
+ * entities are the common ones, and the target is a description field, not a DOM tree.
+ */
+private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+private val HTML_COMMENT_REGEX = Regex("""<!--.*?-->""")
+private val HTML_BLOCK_BREAK_REGEX = Regex("""(?i)</?(p|div|br|li|h[1-6])[^>]*>""")
+private val HTML_ENTITY_REGEX = Regex("""&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);""")
+
+internal fun stripHtml(html: String): String {
+    var text = HTML_COMMENT_REGEX.replace(html, "")
+    text = HTML_BLOCK_BREAK_REGEX.replace(text, "\n")
+    text = HTML_TAG_REGEX.replace(text, "")
+    text = HTML_ENTITY_REGEX.replace(text) { m ->
+        when (val entity = m.groupValues[1].lowercase()) {
+            "amp" -> "&"
+            "lt" -> "<"
+            "gt" -> ">"
+            "quot" -> "\""
+            "apos" -> "'"
+            "nbsp" -> " "
+            "hellip" -> "…"
+            "mdash" -> "—"
+            "ndash" -> "–"
+            else -> when {
+                entity.startsWith("#x") -> entity.takeIf { it.length > 2 }
+                    ?.substring(2)?.toIntOrNull(16)?.let { codePointToChar(it) }
+                    ?: m.value
+                entity.startsWith("#") -> entity.substring(1).toIntOrNull()
+                    ?.let { codePointToChar(it) } ?: m.value
+                else -> m.value
+            }
+        }
+    }
+    return text.lines().map { it.trim() }.joinToString("\n").trim()
+}
+
+private fun codePointToChar(codePoint: Int): String = if (codePoint in 1..0x10FFFF) String(Character.toChars(codePoint)) else ""
 
 // Relative site date ("2w ago"); with latest, the latest time the text can stand for
 fun parseRelativeDate(dateStr: String, latest: Boolean = false): Long {
