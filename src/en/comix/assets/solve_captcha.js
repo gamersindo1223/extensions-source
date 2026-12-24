@@ -417,9 +417,14 @@
 
     (async () => {
         const response = await fetch(location.pathname);
-        if (!response.ok) throw new Error(`HTTP error ${response.status}`);
         const page = await response.text();
-        if (page.includes(TURNSTILE_SCRIPT)) return showSitePage(page);
+        // A 403 can still be a challenge page to render: the site's own Turnstile page, or
+        // Cloudflare's interim managed challenge (the session clearance went stale). The
+        // status alone must not abort before we show it.
+        if (page.includes(TURNSTILE_SCRIPT) || page.includes("_cf_chl_opt") || page.includes("cf-chl-widget")) {
+            return showSitePage(page);
+        }
+        if (!response.ok) throw new Error(`HTTP error ${response.status}`);
         for (let i = 0; i < ROUNDS; i++) {
             if (await round()) {
                 parent.postMessage({ type: "waf-captcha-solved" }, location.origin);

@@ -303,6 +303,27 @@ internal class ComixSigner(
         }
     }
 
+    /**
+     * Re-pulls the bundle while keeping the current one if the fetch fails.
+     *
+     * [invalidate] is for a confirmed rotation; this is for a suspected one (a 403 challenge,
+     * a maybe-stale kid). Clearing the cache first meant a Cloudflare interstitial at startup
+     * deleted the last working bundle and left the signer dead until a restart.
+     */
+    fun refresh() {
+        val fresh = synchronized(lock) {
+            // Keep the old bundle in place until a new one actually resolves.
+            val candidate = runCatching { fetchBundle() }.getOrNull()
+            if (candidate != null) bundle = candidate
+            candidate != null
+        }
+        if (fresh) {
+            Log.i(LOG_TAG, "signer: refreshed (kid=${bundle?.kid})")
+        } else {
+            Log.w(LOG_TAG, "signer: refresh failed; keeping the existing bundle (kid=${bundle?.kid})")
+        }
+    }
+
     // --- bundle lifecycle ---------------------------------------------------
 
     private fun ensureBundle(): Bundle? = bundle ?: synchronized(lock) {
@@ -599,7 +620,22 @@ internal class ComixSigner(
                     "build=${BUILD_REGEX.containsMatchIn(body)}, " +
                     "head=${body.take(160).replace('\n', ' ')}",
             )
-            if (!response.isSuccessful) return null
+            if (!response.isSuccessful) {
+                // A Cloudflare interstitial here is a challenge, not a missing bundle. Record
+                // it so sign() reports "captcha" instead of silently returning null and the
+                // caller gives up without ever running the solver.
+                val challenge = response.code == 403 || response.code == 503
+                if (challenge && (
+                        body.contains("Just a moment") ||
+                            body.contains("_cf_chl_opt") ||
+                            body.contains("cf-chl-widget") ||
+                            body.contains("cdn-cgi/challenge-platform")
+                        )
+                ) {
+                    lastFetchBlockedByChallenge = true
+                }
+                return null
+            }
             body
         }
     }.getOrNull()

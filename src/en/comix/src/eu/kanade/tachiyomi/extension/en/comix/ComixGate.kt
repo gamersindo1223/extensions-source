@@ -402,8 +402,9 @@ internal class ApiClient(
      */
     fun refreshSigner() {
         Log.i(LOG_TAG, "api: refreshing the signer bundle")
-        signer.invalidate()
-        signer.warmUp()
+        // Keep the current bundle if the re-pull fails: a Cloudflare 403 on the home page
+        // used to delete the last working bundle, leaving the signer dead until a restart.
+        signer.refresh()
     }
 
     /** Performs the signed GET, retrying once after a key rotation. */
@@ -479,7 +480,11 @@ internal class ApiClient(
 
                     val text = response.body.string().take(200)
                     Log.w(LOG_TAG, "api: $path -> ${response.code} $text")
-                    Result.failure(TokenRejected(text))
+                    // A 403 can be a Cloudflare interstitial ("Just a moment...") rather than
+                    // the site's JSON captcha_required. Treat both as "solve a captcha, retry"
+                    // so the WebView pass clears it instead of giving up.
+                    val block = ComixBlockDetector.detect(response.code, response.headers, text)
+                    Result.failure(TokenRejected(text, challenge = block is ComixBlock.CloudflareChallenge))
                 }
             }.onFailure { Log.w(LOG_TAG, "api: $path failed: ${it.message}") }.getOrNull()
 
@@ -588,9 +593,9 @@ internal class ApiClient(
     }
 
     /** Marker so a key rotation or a captcha can be told apart from a network failure. */
-    private class TokenRejected(text: String) : Exception(text) {
+    private class TokenRejected(text: String, challenge: Boolean = false) : Exception(text) {
         val retired: Boolean = text.contains("key_retired")
-        val captcha: Boolean = text.contains("captcha_required")
+        val captcha: Boolean = challenge || text.contains("captcha_required")
     }
 
     companion object {
