@@ -550,7 +550,6 @@ internal class ComixSigner(
         // declared is safe and simply skips it.
         val names = VM_VAR_DECL_REGEX.findAll(body)
             .map { it.groupValues[1] }
-            .filter { it.startsWith("vm") }
             .distinct()
             .toList()
         val probes = buildString {
@@ -928,6 +927,10 @@ internal class ComixSigner(
         // (`const vmww=…,vmw7_…={…},vmw6_…=function…`), which is a lexical binding and
         // therefore invisible to `Object.getOwnPropertyNames(globalThis)`. The resolver is
         // appended to the same script, so it can read these bindings by name.
+        //
+        // The name is not assumed to start with `vm`: obfuscation renames it per build, and the
+        // resolver proves a candidate by behaviour (a table that has a kid string and a function
+        // minting `<kid>~…`), so probing every `x =` name is safe.
         private val VM_VAR_DECL_REGEX = Regex("""[,\s;]([A-Za-z_$][\w$]*)\s*=""")
         private val IMPORT_REGEX = Regex("""import\{([^}]*)\}from"\./([^"]+)"""")
         private val HELPER_EXPORT_REGEX = Regex("""export\{([^}]*)\};?\s*$""")
@@ -1008,49 +1011,66 @@ internal class ComixSigner(
                 var names = Object.getOwnPropertyNames(globalThis);
                 var notes = [];
 
-                function tryScope(name, scope) {
-                    if (!scope || typeof scope !== 'object') return null;
-                    var table = null;
-                    try { table = scope.K; } catch (e) { return null; }
-                    if (!table || typeof table !== 'object') return null;
-
-                    var kid = null;
-                    var keys = Object.keys(table);
+                function looksLikeTable(t, name) {
+                    if (!t || typeof t !== 'object') return null;
+                    var keys;
+                    try { keys = Object.keys(t); } catch (e) { return null; }
+                    if (keys.length < 2 || keys.length > 24) return null;
+                    var kid = null, hasFn = false;
                     for (var i = 0; i < keys.length; i++) {
                         var v;
-                        try { v = table[keys[i]]; } catch (e) { continue; }
-                        if (typeof v === 'string' && v.length >= 2 && v.length <= 8 && /^[a-z0-9]+$/.test(v)) { kid = v; break; }
+                        try { v = t[keys[i]]; } catch (e) { continue; }
+                        if (typeof v === 'string' && v.length >= 2 && v.length <= 8 && /^[a-z0-9]+$/.test(v)) kid = v;
+                        else if (typeof v === 'function') hasFn = true;
                     }
-                    if (!kid) { notes.push(name + ':no-kid'); return null; }
-
-                    // Only 'k' has ever been the request signer; confirm rather than assume.
+                    if (!kid || !hasFn) return null;
                     var signName = null;
                     for (var j = 0; j < keys.length; j++) {
-                        var k = keys[j];
                         var fn;
-                        try { fn = table[k]; } catch (e) { continue; }
+                        try { fn = t[keys[j]]; } catch (e) { continue; }
                         if (typeof fn !== 'function') continue;
                         var out;
                         try {
                             out = fn('/manga/x/chapters?page=1', true);
                         } catch (e) {
-                            notes.push(name + '.' + k + ':threw');
+                            notes.push(name + '.' + keys[j] + ':threw');
                             continue;
                         }
                         if (typeof out === 'string' && out.indexOf(kid) === 0 && out.length > kid.length + 4) {
-                            signName = k;
+                            signName = keys[j];
                             break;
                         }
-                        notes.push(name + '.' + k + ':' + (typeof out));
                     }
-                    if (!signName) { notes.push(name + ':no-signer'); return null; }
-
-                    globalThis.__COMIX_VM_SIGN = table;
-                    globalThis.__COMIX_VM_STATE = scope;
+                    if (!signName) return null;
                     var candidates = keys.filter(function (k) {
-                        return k !== signName && typeof table[k] === 'function';
+                        return k !== signName && typeof t[k] === 'function';
                     });
-                    return JSON.stringify({ kid: kid, sign: signName, candidates: candidates });
+                    return { table: t, kid: kid, sign: signName, candidates: candidates };
+                }
+
+                function tryScope(name, scope) {
+                    if (!scope || typeof scope !== 'object') return null;
+                    // The signer table has been member `K` so far, but obfuscation renames
+                    // per build. Try the known member first, then any other own object that
+                    // carries the kid string + signing function shape.
+                    var tried = [];
+                    var found = null;
+                    try { if (scope.K) tried.push(scope.K); } catch (e) {}
+                    var own = [];
+                    try { own = Object.keys(scope); } catch (e) { own = []; }
+                    for (var s = 0; s < own.length; s++) {
+                        var val;
+                        try { val = scope[own[s]]; } catch (e) { continue; }
+                        if (val && typeof val === 'object') tried.push(val);
+                    }
+                    for (var t = 0; t < tried.length && t < 80; t++) {
+                        found = looksLikeTable(tried[t], name);
+                        if (found) break;
+                    }
+                    if (!found) { notes.push(name + ':no-table'); return null; }
+                    globalThis.__COMIX_VM_SIGN = found.table;
+                    globalThis.__COMIX_VM_STATE = scope;
+                    return JSON.stringify({ kid: found.kid, sign: found.sign, candidates: found.candidates });
                 }
 
                 // Free-variable scan: every name the chunk declared at top level (const, let,

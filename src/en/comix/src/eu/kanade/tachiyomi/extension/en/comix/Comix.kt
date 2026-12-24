@@ -310,6 +310,11 @@ abstract class Comix :
                                 }
                             }, false);
                         }
+                        // The site's own Turnstile page needs a human checkbox tap; nobody is
+                        // watching a hidden pass, so tap it. Without this the widget sits
+                        // unclicked until TURNSTILE_WAIT_MS (20s) expires and every solve pays
+                        // the full wait.
+                        ${turnstileTap(touchName)}
                         // Fallback for the site's own page, which shows "Success" in its body.
                         if (document.readyState === 'complete' && text.indexOf('Success') >= 0) {
                             window.__comixWafDone = true;
