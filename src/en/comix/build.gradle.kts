@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Comix"
-    versionCode = 130
+    versionCode = 131
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 

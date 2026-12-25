@@ -82,6 +82,7 @@ abstract class Comix :
         val thirdParty: Boolean = false,
         val title: String = "",
         val url: String = "",
+        val reveal: Boolean = false,
     )
 
     private val apiUrl get() = "$baseUrl/api/v1"
@@ -1865,7 +1866,9 @@ abstract class Comix :
                     // The solver's own request for this path reads the site's page
                     val isFrameLoad = request.requestHeaders["Accept"].orEmpty().contains("text/html")
                     if (isFrameLoad) Log.i(LOG_TAG, "navigating: $requestUrl")
-                    if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad) {
+                    if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad &&
+                        requestUrl.queryParameter("__cf_chl_rt_tk") == null
+                    ) {
                         if (!preferences.solveCaptchas()) {
                             Log.w(LOG_TAG, "site captcha hit, \"Solve captchas\" off -> rejecting")
                             reject(Exception("Open in WebView to solve the captcha, or turn on \"Solve captchas\" in extension settings"))
@@ -1933,7 +1936,7 @@ abstract class Comix :
                         // Show the window only while a challenge is actually on screen. Attaching
                         // it visible up front made every browse and search flash the page even
                         // though those runs never see a challenge.
-                        setChallengeVisible(overlay, webViewRef, state.challenge)
+                        setChallengeVisible(overlay, webViewRef, state.challenge, force = state.reveal)
                     }
                 }
                 val pageOrigin = document?.location()?.toHttpUrl()?.run { "$scheme://$host" }
@@ -1946,6 +1949,49 @@ abstract class Comix :
                         else -> throw Exception("Bad touch from the page: $message")
                     }
                 }
+                // Turnstile renders in a cross-origin frame the top document cannot see or tap.
+                // Inject a relay into EVERY frame (including challenges.cloudflare.com): the
+                // frame that actually holds the widget reports its screen rect to the host,
+                // which taps it through the same touch pipeline. If the blind tap does not
+                // clear the challenge in ~8s, the overlay is force-shown so a human can finish
+                // it (option 1 fallback).
+                val frameRelayName = randomName()
+                webMessageBridge(frameRelayName, setOf("*")) { message ->
+                    val parts = message.split(':')
+                    if (parts.size == 5 && parts[0] == "tap") {
+                        val pts = parts.drop(1).mapNotNull { it.toFloatOrNull() }
+                        if (pts.size == 4) {
+                            Log.i(LOG_TAG, "cfTap: frame relay at ${pts[0]},${pts[1]} ${pts[2]}x${pts[3]}")
+                            tap(pts[0] + minOf(28f, pts[2] / 2f), pts[1] + pts[3] / 2f)
+                        }
+                    }
+                }
+                injectAtDocumentStart(
+                    """
+                    (function () {
+                        if (window !== window.top) {
+                            var sent = 0;
+                            function relay() {
+                                var el = null;
+                                var cands = document.querySelectorAll('input[type=checkbox], [role=checkbox], label, button');
+                                for (var i = 0; i < cands.length; i++) {
+                                    var r = cands[i].getBoundingClientRect();
+                                    if (r.width >= 12 && r.height >= 12) { el = cands[i]; break; }
+                                }
+                                if (!el) return;
+                                var r = el.getBoundingClientRect();
+                                var x = r.left + Math.min(28, r.width / 2), y = r.top + r.height / 2;
+                                var ox = 0, oy = 0, w = window;
+                                try { while (w !== window.top && w.frameElement) { var fr = w.frameElement.getBoundingClientRect(); ox += fr.left; oy += fr.top; w = w.parent; } } catch (e) {}
+                                sent++;
+                                if (sent <= 4) try { window.$frameRelayName.postMessage('tap:' + Math.round(x + ox) + ':' + Math.round(y + oy) + ':' + Math.round(r.width) + ':' + Math.round(r.height)); } catch (e) {}
+                            }
+                            setInterval(relay, 900);
+                        }
+                    })();
+                    """.trimIndent(),
+                    setOf("*"),
+                )
                 // Refuse the site's first-tap ad window
                 withNativeWebView { webView ->
                     webView.settings.setSupportMultipleWindows(true)
@@ -2053,6 +2099,20 @@ abstract class Comix :
                             url: location.href
                         }));
                     }
+                    if (challenge) {
+                        // Blind-tap fallback: if the challenge has been on screen for ~8s with
+                        // no clear (the cross-origin frame relay may be blocked), reveal the
+                        // window so a human can finish it instead of timing out unseen.
+                        window.__comixChallengeSince = window.__comixChallengeSince || Date.now();
+                        if (!window.__comixRevealRequested && Date.now() - window.__comixChallengeSince > 8000) {
+                            window.__comixRevealRequested = true;
+                            window.$logName && window.$logName('[cfTap] blind tap did not clear; revealing window');
+                            window.$stateName && window.$stateName.post(JSON.stringify({ reveal: true }));
+                        }
+                    } else {
+                        window.__comixChallengeSince = 0;
+                        window.__comixRevealRequested = false;
+                    }
                 })()
                 """.trimIndent()
                 if (url != null) {
@@ -2134,10 +2194,13 @@ abstract class Comix :
         overlay: AtomicReference<Dialog?>,
         webViewRef: AtomicReference<android.webkit.WebView?>,
         challenge: Boolean,
+        force: Boolean = false,
     ) {
         val dialog = overlay.get() ?: return
         val webView = webViewRef.get() ?: return
-        val reveal = challenge && preferences.showChallengeWindow()
+        // `force` is the fallback: the blind tap failed to clear the challenge, so reveal the
+        // window for a human even if the preference is off (a hidden challenge would only time out).
+        val reveal = challenge && (force || preferences.showChallengeWindow())
         if (reveal == lastChallengeVisible) return
         lastChallengeVisible = reveal
         val apply = Runnable {
